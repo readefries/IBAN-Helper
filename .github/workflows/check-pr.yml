@@ -3,27 +3,86 @@ name: Check PR
 on:
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
-env:
-  PROJECT_FILE: Example/RFIBANHelper.xcodeproj
-  PROJECT_SCHEME: RFIBANHelper
+permissions:
+  contents: read
 
-jobs:  
+jobs:
   build:
-
     runs-on: ubuntu-latest
+    container: swift:6.4
 
     steps:
-    - uses: actions/checkout@v6
-      with:
-        ref: ${{ github.head_ref }}
-
-    - uses: ruby/setup-ruby@v1
-      with:
-        bundler-cache: true
+    - uses: actions/checkout@v7
 
     - name: Run Tests
       run: swift build && swift test
 
-    - name: Perform Cocoapod lib lint validation
-      run: make install && make validate
+  # Cross-compile for iOS on Linux, using the Apple SDK installed by xtool.
+  # Skipped until the XTOOL_IMAGE repository variable is set, and for forks,
+  # which can't read the private image. See .github/xtool/Containerfile.
+  build-ios:
+    if: >-
+      vars.XTOOL_IMAGE != '' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ vars.XTOOL_IMAGE }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Build library and signed tests for iOS
+      run: make build-ios package-ios-tests
+
+    - name: Show what leaves this runner
+      run: tar -tvzf .build/ios-tests.tar.gz
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ios-tests
+        path: .build/ios-tests.tar.gz
+        if-no-files-found: error
+        retention-days: 1
+
+  # Runs the tests built above. Deliberately has no checkout and a token without
+  # any permissions: this runner only ever receives the compiled bundle.
+  test-ios:
+    needs: build-ios
+    runs-on: xcode-27
+    timeout-minutes: 20
+    permissions: {}
+
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: ios-tests
+
+    - name: Unpack and check the signature
+      run: |
+        tar -xzf ios-tests.tar.gz
+        codesign --verify --strict --verbose=2 RFIBANHelperTests.xctest
+
+    - name: Run tests in the iOS Simulator
+      run: |
+        udid=$(xcrun simctl list devices available --json |
+          jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][0].udid // empty')
+        test -n "$udid" || { echo "::error::No iPhone simulator found"; exit 1; }
+        xcodebuild test-without-building \
+          -xctestrun RFIBANHelperTests.xctestrun \
+          -destination "platform=iOS Simulator,id=$udid" \
+          -resultBundlePath result.xcresult
+
+    - name: Check that tests really ran
+      run: |
+        xcrun xcresulttool get test-results summary --path result.xcresult > summary.json
+        jq '{result, totalTestCount, passedTests, failedTests}' summary.json
+        jq -e '.passedTests > 0 and .failedTests == 0' summary.json
