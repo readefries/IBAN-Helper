@@ -10,21 +10,14 @@ permissions:
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
+    container: swift:6.4
 
     steps:
     - uses: actions/checkout@v7
 
-    - uses: ruby/setup-ruby@v1
-      with:
-        bundler-cache: true
-
     - name: Run Tests
       run: swift build && swift test
-
-    - name: Perform Cocoapod lib lint validation
-      run: make install && make validate
 
   # Cross-compile for iOS on Linux, using the Apple SDK installed by xtool.
   # Skipped until the XTOOL_IMAGE repository variable is set, and for forks,
